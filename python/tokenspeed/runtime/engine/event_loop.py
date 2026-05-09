@@ -897,6 +897,12 @@ class EventLoop:
                             forward_op, results, on_first_token
                         )
                     )
+                    # Model-free drafters (e.g. SUFFIX) stage their next-round
+                    # drafts here, OUTSIDE the captured forward, using the
+                    # CPU-side sampled tokens that ``_commit_forward_results``
+                    # has already synchronized.
+                    self.model_executor.prepare_decode_drafts(forward_op, results)
+                    self.model_executor.handle_request_changes(request_changes)
 
             if self.pd_kv_transfer is not None:
                 pd_events = self.pd_kv_transfer.generate_events()
@@ -1050,6 +1056,12 @@ class EventLoop:
                 request_changes.extend(
                     self._commit_forward_results(prev_forward_op, prev_results)
                 )
+                # Model-free drafters stage drafts for the NEXT-NEXT step
+                # using ``prev_forward_op``'s freshly-synced CPU tokens.
+                # In overlap mode this introduces a one-step lag in the
+                # suffix tree; documented and tolerable.
+                self.model_executor.prepare_decode_drafts(prev_forward_op, prev_results)
+                self.model_executor.handle_request_changes(request_changes)
 
             # ---- collect PD events ----
             if self.pd_kv_transfer is not None:

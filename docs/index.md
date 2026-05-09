@@ -35,6 +35,7 @@ features:
 - [Server Parameters](./configuration/server.md)
 - [Compatible Parameters](./configuration/compatible-parameters.md)
 - [Parallelism](./serving/parallelism.md)
+- [Suffix Decoding (Model-Free Spec Decode)](./serving/speculative-decoding-suffix.md)
 
 ## Common Workflow
 

@@ -25,9 +25,13 @@ class SpeculativeAlgorithm(IntEnum):
     NONE = auto()
     EAGLE3 = auto()
     MTP = auto()
+    SUFFIX = auto()
 
     def is_none(self) -> bool:
         return self == SpeculativeAlgorithm.NONE
+
+    def is_model_free(self) -> bool:
+        return self == SpeculativeAlgorithm.SUFFIX
 
     def needs_draft_decode_prealloc(self) -> bool:
         return self in (SpeculativeAlgorithm.EAGLE3, SpeculativeAlgorithm.MTP)
@@ -37,6 +41,7 @@ class SpeculativeAlgorithm(IntEnum):
         name_map = {
             "EAGLE3": SpeculativeAlgorithm.EAGLE3,
             "MTP": SpeculativeAlgorithm.MTP,
+            "SUFFIX": SpeculativeAlgorithm.SUFFIX,
             None: SpeculativeAlgorithm.NONE,
         }
         if name is not None:

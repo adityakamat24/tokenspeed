@@ -27,11 +27,18 @@ from typing import TYPE_CHECKING
 import torch
 from tokenspeed_kernel.platform import current_platform
 
+from tokenspeed.runtime.cache.suffix_cache import SuffixCache
 from tokenspeed.runtime.configs.model_config import ModelConfig
 from tokenspeed.runtime.execution.cache_loc_kernel import update_block_table
 from tokenspeed.runtime.execution.context import ForwardContext
 from tokenspeed.runtime.execution.cuda_graph_wrapper import CudaGraphWrapper
+from tokenspeed.runtime.execution.drafter.base import (
+    BaseDrafter,
+    ModelBasedDrafter,
+    ModelFreeDrafter,
+)
 from tokenspeed.runtime.execution.drafter.eagle import Eagle
+from tokenspeed.runtime.execution.drafter.suffix import SuffixDrafter
 from tokenspeed.runtime.execution.forward_batch_info import (
     CaptureHiddenMode,
     ForwardMode,
@@ -55,7 +62,58 @@ if TYPE_CHECKING:
 
 logger = get_colorful_logger(__name__)
 
-_DRAFTER_MAPPING = {"EAGLE3": Eagle, "MTP": Eagle}
+
+def _build_drafter(
+    config: ModelExecutorConfig,
+    *,
+    runtime_states: RuntimeStates,
+    input_buffers: InputBuffers,
+    req_to_page: torch.Tensor,
+    draft_model_runner: ModelRunner | None,
+    draft_attn_backend: AttentionBackend | None,
+    draft_token_to_kv_pool: BaseTokenToKVPool | None,
+) -> BaseDrafter:
+    """Construct the configured drafter.
+
+    Eagle3 / MTP take the model-based path with their full draft-worker
+    dependencies; SUFFIX takes the model-free path and constructs its own
+    :class:`SuffixCache`.
+    """
+    algo = config.spec_algo
+    if algo in ("EAGLE3", "MTP"):
+        return Eagle(
+            spec_num_tokens=config.spec_num_tokens,
+            spec_num_steps=config.spec_num_steps,
+            draft_model_runner=draft_model_runner,
+            page_size=config.block_size,
+            runtime_states=runtime_states,
+            input_buffers=input_buffers,
+            req_to_page=req_to_page,
+            attn_backend=draft_attn_backend,
+            token_to_kv_pool=draft_token_to_kv_pool,
+            vocab_size=config.vocab_size,
+        )
+    if algo == "SUFFIX":
+        suffix_cache = SuffixCache(
+            max_tree_depth=config.suffix_max_tree_depth,
+            max_active_requests=config.suffix_max_active_requests,
+            enable_global=config.suffix_enable_global,
+            global_max_completed=config.suffix_global_max_completed,
+        )
+        return SuffixDrafter(
+            spec_num_tokens=config.spec_num_tokens,
+            suffix_cache=suffix_cache,
+            match_window=config.suffix_match_window,
+            max_active_bs=max(
+                config.max_num_seqs // max(config.data_parallel_size, 1),
+                1,
+            ),
+            runtime_states=runtime_states,
+            input_buffers=input_buffers,
+            device=config.device,
+            vocab_size=config.vocab_size,
+        )
+    raise ValueError(f"Unsupported speculative algorithm: {algo!r}")
 
 
 @dataclass
@@ -93,6 +151,12 @@ class ModelExecutorConfig:
     spec_num_steps: int | None = None
     # spec_num_tokens == spec_num_steps + 1 for now (without Tree Attention)
     spec_num_tokens: int | None = None
+    # SUFFIX-specific knobs (read only when spec_algo == "SUFFIX")
+    suffix_match_window: int = 8
+    suffix_max_tree_depth: int = 24
+    suffix_max_active_requests: int = 1024
+    suffix_enable_global: bool = False
+    suffix_global_max_completed: int = 10_000
 
     # ====== GRAMMAR =========
     # "none" disables all grammar handling; otherwise the backend name
@@ -140,6 +204,21 @@ class ModelExecutorConfig:
             spec_algo=server_args.speculative_algorithm,
             spec_num_steps=server_args.speculative_num_steps,
             spec_num_tokens=server_args.speculative_num_draft_tokens,
+            suffix_match_window=getattr(
+                server_args, "speculative_suffix_match_window", 8
+            ),
+            suffix_max_tree_depth=getattr(
+                server_args, "speculative_suffix_max_tree_depth", 24
+            ),
+            suffix_max_active_requests=getattr(
+                server_args, "speculative_suffix_max_active_requests", 1024
+            ),
+            suffix_enable_global=getattr(
+                server_args, "speculative_suffix_enable_global", False
+            ),
+            suffix_global_max_completed=getattr(
+                server_args, "speculative_suffix_global_max_completed", 10_000
+            ),
             grammar_backend=server_args.grammar_backend,
             disable_capturable_grammar=server_args.disable_capturable_grammar,
             mamba_cache_chunk_size=server_args.mamba_cache_chunk_size,
@@ -206,25 +285,25 @@ class ModelExecutor:
             mamba_pool=mamba_pool,
         )
         if self.config.spec_algo is not None:
-            DrafterImpl = _DRAFTER_MAPPING[config.spec_algo]
-            self.drafter = DrafterImpl(
-                spec_num_tokens=config.spec_num_tokens,
-                spec_num_steps=config.spec_num_steps,
-                draft_model_runner=draft_model_runner,
-                page_size=config.block_size,
+            self.drafter = _build_drafter(
+                config,
                 runtime_states=self.runtime_states,
                 input_buffers=self.input_buffers,
                 req_to_page=self.req_to_page,
-                attn_backend=draft_attn_backend,
-                token_to_kv_pool=draft_token_to_kv_pool,
-                vocab_size=config.vocab_size,
+                draft_model_runner=draft_model_runner,
+                draft_attn_backend=draft_attn_backend,
+                draft_token_to_kv_pool=draft_token_to_kv_pool,
             )
-            embed, head = self.model_runner.model.get_embed_and_head()
-            draft_model_runner.model.set_embed_and_head(embed, head)
-            if config.spec_algo in ("EAGLE3",) and hasattr(
-                self.model_runner.model, "set_eagle3_layers_to_capture"
-            ):
-                self.model_runner.model.set_eagle3_layers_to_capture()
+            # Model-based drafters share the target model's embed/head and may
+            # need Eagle3-specific capture-layer wiring; the model-free SUFFIX
+            # path skips both since it has no draft model to share weights into.
+            if isinstance(self.drafter, ModelBasedDrafter):
+                embed, head = self.model_runner.model.get_embed_and_head()
+                draft_model_runner.model.set_embed_and_head(embed, head)
+                if config.spec_algo in ("EAGLE3",) and hasattr(
+                    self.model_runner.model, "set_eagle3_layers_to_capture"
+                ):
+                    self.model_runner.model.set_eagle3_layers_to_capture()
         else:
             self.drafter = None
 
@@ -449,6 +528,26 @@ class ModelExecutor:
             self.runtime_states.update_valid_cache_length(
                 req_pool_indices, accept_lengths
             )
+
+    def prepare_decode_drafts(self, forward_op, results: ModelExecutionResult) -> None:
+        """Pre-stage drafts for the next decode step (model-free drafters).
+
+        Called from the event loop after :meth:`_commit_forward_results`'s
+        ``post_process_forward_op`` synchronizes results to CPU. Delegates
+        to :class:`ModelFreeDrafter` instances; no-op otherwise.
+        """
+        if isinstance(self.drafter, ModelFreeDrafter):
+            self.drafter.prepare_decode_drafts(forward_op, results)
+
+    def handle_request_changes(self, request_changes: list) -> None:
+        """Forward per-request lifecycle events to model-free drafters.
+
+        Called from the event loop after :meth:`prepare_decode_drafts`. The
+        drafter scans ``request_changes`` for ``ForwardEvent.Finish`` and
+        drops associated state.
+        """
+        if isinstance(self.drafter, ModelFreeDrafter):
+            self.drafter.handle_request_changes(request_changes)
 
     def _build_sampling_info(
         self,
@@ -678,10 +777,12 @@ class ModelExecutor:
             input_lengths=empty,
         )
 
-        # If a drafter is active, its model also has MoE layers that issue
-        # NCCL collectives. Idle ranks must match those collectives:
+        # If a model-based drafter is active, its model also has MoE layers
+        # that issue NCCL collectives. Idle ranks must match those collectives:
         # 1 first-step forward + (spec_num_steps - 1) multi-step decode forwards.
-        if self.drafter is not None:
+        # Model-free drafters (e.g. SUFFIX) own no draft model, so there is
+        # nothing to mirror on idle ranks.
+        if isinstance(self.drafter, ModelBasedDrafter):
             draft_ctx = ForwardContext(
                 attn_backend=self.drafter.attn_backend,
                 token_to_kv_pool=self.drafter.token_to_kv_pool,

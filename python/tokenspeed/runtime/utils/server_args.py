@@ -214,6 +214,12 @@ class ServerArgs:
     speculative_eagle_topk: int = 1
     speculative_num_draft_tokens: int | None = None
     eagle3_layers_to_capture: str | None = None
+    # SUFFIX-only knobs. Read by the runtime when --speculative-algorithm SUFFIX.
+    speculative_suffix_match_window: int = 8
+    speculative_suffix_max_tree_depth: int = 24
+    speculative_suffix_max_active_requests: int = 1024
+    speculative_suffix_enable_global: bool = False
+    speculative_suffix_global_max_completed: int = 10_000
     # Logprob support flags — all OFF by default. Enabling extends the
     # captured CUDA-graph footprint; requests asking for logprobs on a
     # server started without the matching flag will receive empty logprobs.
@@ -499,6 +505,34 @@ class ServerArgs:
         self.validate_cache_options()
 
     def resolve_speculative_decoding(self):
+        # SUFFIX is model-free: short-circuit the whole draft-model resolution
+        # so we don't accidentally point ``speculative_draft_model_path`` at
+        # the base model or pull in a draft attention backend.
+        if self.speculative_algorithm == "SUFFIX":
+            if self.speculative_draft_model_path is not None:
+                raise ValueError(
+                    "--speculative-draft-model-path is incompatible with "
+                    "--speculative-algorithm SUFFIX (suffix decoding is "
+                    "model-free)."
+                )
+            if (
+                self.speculative_num_steps is not None
+                and self.speculative_num_steps != 1
+            ):
+                raise ValueError(
+                    "--speculative-num-steps must be 1 for SUFFIX (the "
+                    "drafter emits its full draft in a single proposal)."
+                )
+            # SUFFIX is single-step.
+            self.speculative_num_steps = 1
+            self.draft_model_path_use_base = False
+            # Sensible default draft-token budget for SUFFIX. Lower than the
+            # EAGLE3 default to amortize the per-batch padding cost when
+            # actual matches are short (lesson from SGLang #13553).
+            if self.speculative_num_draft_tokens is None:
+                self.speculative_num_draft_tokens = 4
+            return
+
         # Keep drafter backend consistent with the main model unless explicitly set.
         if (
             self.speculative_algorithm is not None
@@ -1347,8 +1381,13 @@ class ServerArgs:
         parser.add_argument(
             "--speculative-algorithm",
             type=str,
-            choices=["EAGLE3", "MTP"],
-            help="Speculative algorithm.",
+            choices=["EAGLE3", "MTP", "SUFFIX"],
+            help=(
+                "Speculative algorithm. EAGLE3 / MTP are model-based (require "
+                "--speculative-draft-model-path). SUFFIX is a model-free, "
+                "CPU-side suffix-tree drafter — no draft model needed; "
+                "particularly effective on agentic / repetitive workloads."
+            ),
         )
         parser.add_argument(
             "--speculative-draft-model-path",
@@ -1380,6 +1419,52 @@ class ServerArgs:
             type=int,
             help="The number of tokens sampled from the draft model in Speculative Decoding.",
             default=ServerArgs.speculative_num_draft_tokens,
+        )
+        parser.add_argument(
+            "--speculative-suffix-match-window",
+            type=int,
+            default=ServerArgs.speculative_suffix_match_window,
+            help=(
+                "[SUFFIX] Length of the trailing accepted-token window used "
+                "as the query context against the suffix tree. Capped at "
+                "max_tree_depth - 1."
+            ),
+        )
+        parser.add_argument(
+            "--speculative-suffix-max-tree-depth",
+            type=int,
+            default=ServerArgs.speculative_suffix_max_tree_depth,
+            help=(
+                "[SUFFIX] Maximum depth (in tokens) of inserted suffix-tree "
+                "paths. Bounds memory per request to O(L * max_tree_depth)."
+            ),
+        )
+        parser.add_argument(
+            "--speculative-suffix-max-active-requests",
+            type=int,
+            default=ServerArgs.speculative_suffix_max_active_requests,
+            help=(
+                "[SUFFIX] Cap on simultaneous per-request suffix trees. "
+                "Excess trees are evicted by recency."
+            ),
+        )
+        parser.add_argument(
+            "--speculative-suffix-enable-global",
+            action="store_true",
+            default=ServerArgs.speculative_suffix_enable_global,
+            help=(
+                "[SUFFIX] Maintain a cross-request suffix tree (FIFO over "
+                "completed-request contributions). Default off."
+            ),
+        )
+        parser.add_argument(
+            "--speculative-suffix-global-max-completed",
+            type=int,
+            default=ServerArgs.speculative_suffix_global_max_completed,
+            help=(
+                "[SUFFIX] FIFO size of completed-request contributions when "
+                "--speculative-suffix-enable-global is set."
+            ),
         )
         parser.add_argument(
             "--enable-output-logprobs",

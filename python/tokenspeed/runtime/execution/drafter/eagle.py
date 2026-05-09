@@ -28,7 +28,7 @@ from typing_extensions import override
 
 from tokenspeed.runtime.execution.cache_loc_kernel import compute_out_cache_loc
 from tokenspeed.runtime.execution.context import ForwardContext
-from tokenspeed.runtime.execution.drafter.base import BaseDrafter
+from tokenspeed.runtime.execution.drafter.base import ModelBasedDrafter
 from tokenspeed.runtime.execution.forward_batch_info import (
     CaptureHiddenMode,
     ForwardMode,
@@ -59,7 +59,7 @@ class EagleDraftInput:
     all_decode_or_idle: bool = False
 
 
-class Eagle(BaseDrafter):
+class Eagle(ModelBasedDrafter):
     """
     Draft model runner that implements the Eagle/Eagle3 algorithm.
     """
